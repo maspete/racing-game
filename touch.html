@@ -445,13 +445,22 @@ const camera = new THREE.PerspectiveCamera(
     3000
 );
 
+// iPads and phones have less graphics power than desktop computers.
+// Use a lighter render setup on touch devices to keep the race smooth.
+const isTouchDevice = window.matchMedia("(pointer: coarse)").matches ||
+                      window.matchMedia("(hover: none)").matches;
+
 const renderer = new THREE.WebGLRenderer({
-    antialias: true
+    antialias: !isTouchDevice,
+    powerPreference: "high-performance"
 });
 
 renderer.setSize(window.innerWidth, window.innerHeight);
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-renderer.shadowMap.enabled = true;
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isTouchDevice ? 1.25 : 1.75));
+
+// Dynamic shadows are expensive on iPads. Keep them on desktop, but turn
+// them off on touch devices; the scene lighting and colors remain intact.
+renderer.shadowMap.enabled = !isTouchDevice;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
 document.body.appendChild(renderer.domElement);
@@ -463,9 +472,9 @@ document.body.appendChild(renderer.domElement);
 const sunlight = new THREE.DirectionalLight(0xffffff, 2);
 
 sunlight.position.set(200, 400, 100);
-sunlight.castShadow = true;
-sunlight.shadow.mapSize.width = 2048;
-sunlight.shadow.mapSize.height = 2048;
+sunlight.castShadow = !isTouchDevice;
+sunlight.shadow.mapSize.width = isTouchDevice ? 512 : 1024;
+sunlight.shadow.mapSize.height = isTouchDevice ? 512 : 1024;
 
 scene.add(sunlight);
 
@@ -838,66 +847,42 @@ if (!isBeachRace) {
 // TREES
 // ==================================================
 
-// Build fuller trees with textured-looking trunks, visible branches,
-// and several overlapping leaf clusters instead of one simple sphere.
-function createTree(x, z) {
-    const tree = new THREE.Group();
+// City forest: use InstancedMesh so hundreds of trees are drawn in only
+// a handful of graphics calls. This is much lighter than making every
+// trunk, branch, and leaf its own separate mesh.
+function createOptimizedCityForest() {
+    const treeSpots = [];
 
-    const scale = 0.85 + Math.random() * 0.35;
-    const trunkHeight = 6.2 * scale;
-
-    const barkMaterial = new THREE.MeshStandardMaterial({
-        color: 0x60402a,
-        roughness: 1
-    });
-    const branchMaterial = new THREE.MeshStandardMaterial({
-        color: 0x68472e,
-        roughness: 1
-    });
-
-    const trunk = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.42 * scale, 0.78 * scale, trunkHeight, 10),
-        barkMaterial
-    );
-    trunk.position.y = trunkHeight / 2;
-    trunk.castShadow = true;
-    trunk.receiveShadow = true;
-    tree.add(trunk);
-
-    // Add several angled branches that reach into the canopy.
-    function addBranch(start, end, radius) {
-        const direction = new THREE.Vector3().subVectors(end, start);
-        const length = direction.length();
-        const branch = new THREE.Mesh(
-            new THREE.CylinderGeometry(radius * 0.55, radius, length, 7),
-            branchMaterial
-        );
-        branch.position.copy(start).add(end).multiplyScalar(0.5);
-        branch.quaternion.setFromUnitVectors(
-            new THREE.Vector3(0, 1, 0),
-            direction.normalize()
-        );
-        branch.castShadow = true;
-        tree.add(branch);
+    function isSafeTreeSpot(x, z) {
+        for (const roadPosition of roadPositions) {
+            if (Math.abs(x - roadPosition) < roadWidth / 2 + 10) return false;
+            if (Math.abs(z - roadPosition) < roadWidth / 2 + 10) return false;
+        }
+        for (let i = 0; i <= 90; i++) {
+            const point = cityCurve.getPoint(i / 90);
+            const dx = x - point.x;
+            const dz = z - point.z;
+            if (dx * dx + dz * dz < (roadWidth / 2 + 12) ** 2) return false;
+        }
+        return true;
     }
 
-    const branchLevels = [0.48, 0.62, 0.74, 0.84];
-    for (const level of branchLevels) {
-        const angle = Math.random() * Math.PI * 2;
-        const branchStart = new THREE.Vector3(
-            Math.cos(angle) * 0.12,
-            trunkHeight * level,
-            Math.sin(angle) * 0.12
-        );
-        const reach = (2.0 + Math.random() * 1.1) * scale;
-        const branchEnd = new THREE.Vector3(
-            Math.cos(angle) * reach,
-            trunkHeight * (level + 0.12),
-            Math.sin(angle) * reach
-        );
-        addBranch(branchStart, branchEnd, 0.22 * scale);
+    for (const p of roadPositions) {
+        for (let d = -540; d <= 540; d += 42) {
+            const spots = [
+                [p + 26, d], [p - 26, d], [d, p + 26], [d, p - 26],
+                [p + 46, d + 20], [p - 46, d - 20],
+                [d + 20, p + 46], [d - 20, p - 46]
+            ];
+            for (const [x, z] of spots) {
+                if (isSafeTreeSpot(x, z)) treeSpots.push({ x, z });
+            }
+        }
     }
+    if (!treeSpots.length) return;
 
+    const trunkMaterial = new THREE.MeshStandardMaterial({ color: 0x60402a, roughness: 1 });
+    const branchMaterial = new THREE.MeshStandardMaterial({ color: 0x68472e, roughness: 1 });
     const leafMaterials = [
         new THREE.MeshStandardMaterial({ color: 0x174f27, roughness: 1 }),
         new THREE.MeshStandardMaterial({ color: 0x236b32, roughness: 1 }),
@@ -905,92 +890,99 @@ function createTree(x, z) {
         new THREE.MeshStandardMaterial({ color: 0x3d8742, roughness: 1 })
     ];
 
-    // A layered canopy gives the tree a more natural, rounded silhouette.
+    const trunks = new THREE.InstancedMesh(
+        new THREE.CylinderGeometry(0.42, 0.78, 1, 8), trunkMaterial, treeSpots.length
+    );
+    const branches = new THREE.InstancedMesh(
+        new THREE.CylinderGeometry(0.55, 1, 1, 5), branchMaterial, treeSpots.length * 4
+    );
+    const leaves = leafMaterials.map(material =>
+        new THREE.InstancedMesh(
+            new THREE.SphereGeometry(1, 9, 7), material, treeSpots.length * 9
+        )
+    );
+
+    const dummy = new THREE.Object3D();
+    const up = new THREE.Vector3(0, 1, 0);
+    const yawAxis = new THREE.Vector3(0, 1, 0);
+    const branchQuaternion = new THREE.Quaternion();
+    const treeQuaternion = new THREE.Quaternion();
+    const localStart = new THREE.Vector3();
+    const localEnd = new THREE.Vector3();
+    const worldStart = new THREE.Vector3();
+    const worldEnd = new THREE.Vector3();
+    const direction = new THREE.Vector3();
+    const leafCounts = [0, 0, 0, 0];
+    let branchIndex = 0;
+
     const canopy = [
-        [0, 0, 0, 3.0],
-        [-1.7, 0.1, 0.3, 2.45],
-        [1.7, 0.2, -0.4, 2.5],
-        [0.3, 0.3, 1.7, 2.35],
-        [-0.5, 0.2, -1.8, 2.4],
-        [-1.15, 2.0, -0.4, 2.25],
-        [1.1, 2.0, 0.5, 2.35],
-        [0.1, 2.45, -0.9, 2.2],
+        [0, 0, 0, 3.0], [-1.7, 0.1, 0.3, 2.45],
+        [1.7, 0.2, -0.4, 2.5], [0.3, 0.3, 1.7, 2.35],
+        [-0.5, 0.2, -1.8, 2.4], [-1.15, 2.0, -0.4, 2.25],
+        [1.1, 2.0, 0.5, 2.35], [0.1, 2.45, -0.9, 2.2],
         [0.1, 3.5, 0.1, 1.8]
     ];
 
-    for (let i = 0; i < canopy.length; i++) {
-        const [cx, cy, cz, radius] = canopy[i];
-        const leaves = new THREE.Mesh(
-            new THREE.SphereGeometry(radius * scale, 14, 12),
-            leafMaterials[Math.floor(Math.random() * leafMaterials.length)]
-        );
-        leaves.position.set(
-            cx * scale,
-            trunkHeight * 0.72 + cy * scale,
-            cz * scale
-        );
-        leaves.scale.set(
-            1 + Math.random() * 0.12,
-            0.88 + Math.random() * 0.18,
-            1 + Math.random() * 0.12
-        );
-        leaves.castShadow = true;
-        leaves.receiveShadow = true;
-        tree.add(leaves);
-    }
+    treeSpots.forEach((spot, treeIndex) => {
+        const scale = 0.85 + Math.random() * 0.35;
+        const trunkHeight = 6.2 * scale;
+        const yaw = Math.random() * Math.PI * 2;
+        treeQuaternion.setFromAxisAngle(yawAxis, yaw);
 
-    tree.position.set(x, 0, z);
-    tree.rotation.y = Math.random() * Math.PI * 2;
-    scene.add(tree);
-}
+        dummy.position.set(spot.x, trunkHeight / 2, spot.z);
+        dummy.quaternion.copy(treeQuaternion);
+        dummy.scale.set(scale, trunkHeight, scale);
+        dummy.updateMatrix();
+        trunks.setMatrixAt(treeIndex, dummy.matrix);
 
-// Check whether a tree would overlap a road.
-function isSafeTreeSpot(x, z) {
-    // Leave a clear margin beside every straight city road.
-    for (const roadPosition of roadPositions) {
-        if (Math.abs(x - roadPosition) < roadWidth / 2 + 10) return false;
-        if (Math.abs(z - roadPosition) < roadWidth / 2 + 10) return false;
-    }
-
-    // Keep trees away from the curved road as well.
-    for (let i = 0; i <= 180; i++) {
-        const point = cityCurve.getPoint(i / 180);
-        const dx = x - point.x;
-        const dz = z - point.z;
-
-        if (Math.sqrt(dx * dx + dz * dz) < roadWidth / 2 + 12) {
-            return false;
+        for (const level of [0.48, 0.62, 0.74, 0.84]) {
+            const angle = Math.random() * Math.PI * 2;
+            const reach = (2.0 + Math.random() * 1.1) * scale;
+            localStart.set(0.12, trunkHeight * level, 0);
+            localEnd.set(Math.cos(angle) * reach, trunkHeight * (level + 0.12), Math.sin(angle) * reach);
+            localStart.applyQuaternion(treeQuaternion);
+            localEnd.applyQuaternion(treeQuaternion);
+            worldStart.set(spot.x + localStart.x, localStart.y, spot.z + localStart.z);
+            worldEnd.set(spot.x + localEnd.x, localEnd.y, spot.z + localEnd.z);
+            direction.subVectors(worldEnd, worldStart);
+            const branchLength = direction.length();
+            dummy.position.copy(worldStart).add(worldEnd).multiplyScalar(0.5);
+            branchQuaternion.setFromUnitVectors(up, direction.normalize());
+            dummy.quaternion.copy(branchQuaternion);
+            dummy.scale.set(0.22 * scale, branchLength, 0.22 * scale);
+            dummy.updateMatrix();
+            branches.setMatrixAt(branchIndex++, dummy.matrix);
         }
-    }
 
-    return true;
+        canopy.forEach(([cx, cy, cz, radius]) => {
+            const materialIndex = Math.floor(Math.random() * leafMaterials.length);
+            const local = new THREE.Vector3(cx * scale, trunkHeight * 0.72 + cy * scale, cz * scale);
+            local.applyQuaternion(treeQuaternion);
+            dummy.position.set(spot.x + local.x, local.y, spot.z + local.z);
+            dummy.quaternion.copy(treeQuaternion);
+            const leafScale = 1 + Math.random() * 0.12;
+            dummy.scale.set(
+                radius * scale * leafScale,
+                radius * scale * (0.88 + Math.random() * 0.18),
+                radius * scale * leafScale
+            );
+            dummy.updateMatrix();
+            leaves[materialIndex].setMatrixAt(leafCounts[materialIndex]++, dummy.matrix);
+        });
+    });
+
+    trunks.instanceMatrix.needsUpdate = true;
+    branches.count = branchIndex;
+    branches.instanceMatrix.needsUpdate = true;
+    scene.add(trunks, branches);
+    leaves.forEach((mesh, index) => {
+        mesh.count = leafCounts[index];
+        mesh.instanceMatrix.needsUpdate = true;
+        scene.add(mesh);
+    });
 }
 
-// More rows and closer spacing add trees throughout the city blocks.
-// Every position is checked first so trees stay off the roads.
-if (!isBeachRace) {
-    for (const p of roadPositions) {
-        for (let d = -540; d <= 540; d += 42) {
-            const treeSpots = [
-                [p + 26, d],
-                [p - 26, d],
-                [d, p + 26],
-                [d, p - 26],
-                [p + 46, d + 20],
-                [p - 46, d - 20],
-                [d + 20, p + 46],
-                [d - 20, p - 46]
-            ];
-
-            for (const [x, z] of treeSpots) {
-                if (isSafeTreeSpot(x, z)) {
-                    createTree(x, z);
-                }
-            }
-        }
-    }
-
-}
+if (!isBeachRace) createOptimizedCityForest();
 
 // ==================================================
 
@@ -1592,7 +1584,9 @@ for (let i = 0; i < raceRoute.length - 1; i++) {
 // The road is 30 units wide; this boundary leaves room for the cars.
 function getDistanceFromRaceRoute(position) {
     let closestDistanceSquared = Infinity;
-    let closestPoint = raceRoute[0].clone();
+    let closestX = raceRoute[0].x;
+    let closestY = raceRoute[0].y;
+    let closestZ = raceRoute[0].z;
 
     for (let i = 0; i < raceRoute.length - 1; i++) {
         const start = raceRoute[i];
@@ -1601,32 +1595,28 @@ function getDistanceFromRaceRoute(position) {
         const dz = end.z - start.z;
         const lengthSquared = dx * dx + dz * dz;
 
-        let t = (
-            (position.x - start.x) * dx +
-            (position.z - start.z) * dz
-        ) / lengthSquared;
-
+        let t = ((position.x - start.x) * dx +
+                 (position.z - start.z) * dz) / lengthSquared;
         t = Math.max(0, Math.min(1, t));
 
-        const point = new THREE.Vector3(
-            start.x + dx * t,
-            start.y + (end.y - start.y) * t,
-            start.z + dz * t
-        );
-
-        const distanceSquared =
-            (position.x - point.x) ** 2 +
-            (position.z - point.z) ** 2;
+        const pointX = start.x + dx * t;
+        const pointY = start.y + (end.y - start.y) * t;
+        const pointZ = start.z + dz * t;
+        const offsetX = position.x - pointX;
+        const offsetZ = position.z - pointZ;
+        const distanceSquared = offsetX * offsetX + offsetZ * offsetZ;
 
         if (distanceSquared < closestDistanceSquared) {
             closestDistanceSquared = distanceSquared;
-            closestPoint = point;
+            closestX = pointX;
+            closestY = pointY;
+            closestZ = pointZ;
         }
     }
 
     return {
         distance: Math.sqrt(closestDistanceSquared),
-        point: closestPoint
+        point: new THREE.Vector3(closestX, closestY, closestZ)
     };
 }
 
@@ -2623,9 +2613,23 @@ function animate() {
 
     requestAnimationFrame(animate);
 
+    const frameNow = performance.now();
     updateCountdown();
-    updateRaceTimer();
-    updateCrashEffects(performance.now());
+
+    // Text and HUD elements do not need to be recalculated on every
+    // graphics frame. Updating them 10 times per second saves CPU time.
+    if (frameNow - lastHudUpdateAt >= 100) {
+        updateRaceTimer();
+        updateBoostDisplay();
+
+        const currentSpeed = Math.round(Math.abs(speed) * 100);
+        document.querySelector(".gauge-number").textContent = currentSpeed;
+        const needleAngle = -130 + (Math.min(currentSpeed, 150) / 150) * 260;
+        document.getElementById("needle").style.transform = `rotate(${needleAngle}deg)`;
+        lastHudUpdateAt = frameNow;
+    }
+
+    updateCrashEffects(frameNow);
 
     // Only allow driving after the countdown.
     if (raceStarted && !raceFinished) {
@@ -2723,13 +2727,16 @@ function animate() {
 
     }
 
-    // Update camera and current race position.
+    // Update the camera every frame, but calculate race standings less often.
     updateCamera();
-    updateRacePosition();
+    if (frameNow - lastPositionUpdateAt >= 150) {
+        updateRacePosition();
+        lastPositionUpdateAt = frameNow;
+    }
 
     // Show animated blue exhaust flames only while the player's boost is active.
     const boostingNow =
-        performance.now() < playerBoostActiveUntil &&
+        frameNow < playerBoostActiveUntil &&
         !playerCrashUntil;
     car.userData.boostFlames.forEach((flame, index) => {
         flame.visible = boostingNow;
@@ -2739,21 +2746,6 @@ function animate() {
             flame.scale.set(pulse, pulse, 0.85 + pulse * 0.25);
         }
     });
-
-    // Update the boost charge meter.
-    updateBoostDisplay();
-
-    // Update speedometer
-    const currentSpeed = Math.round(Math.abs(speed) * 100);
-
-    document.querySelector(".gauge-number").textContent =
-        currentSpeed;
-
-    const needleAngle =
-        -130 + (Math.min(currentSpeed, 150) / 150) * 260;
-
-    document.getElementById("needle").style.transform =
-        `rotate(${needleAngle}deg)`;
 
     renderer.render(scene, camera);
 }
